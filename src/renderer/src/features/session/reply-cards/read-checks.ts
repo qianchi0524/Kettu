@@ -14,11 +14,37 @@ export interface Check {
 }
 
 const DURATION = /^[\d.,]+\s*(?:ms|s|sec|min|m|秒|毫秒|分|分钟|小时)$/i
-const PART = /(\d+)\s*\/\s*(\d+)/
-const IS_PART = /(?:^|\s)\d+\s*\/\s*\d+(?:\s*(?:项|个|条|tests?|checks?))?(?:$|[，,\s])/i
+const COUNT_UNIT = /项(?!目)|[个条]|(?:tests?|checks?|cases?)\b/
+const PART = new RegExp(
+  String.raw`(?<![^\s:\uff1a,\uff0c])(\d+)\s*\/\s*(\d+)(?=\s*(${COUNT_UNIT.source})|$|[\uff0c,\s])`,
+  'gi',
+)
+const MONTH_DAY = /^(?:0?[1-9]|1[0-2])\s*\/\s*(?:0?[1-9]|[12]\d|3[01])$/
+const COUNT_PREFIX = /(?:\b(?:tests?|checks?|cases?)|项数|个数|数量)([:：])?\s*$/i
 
-const withoutPart = (cell: string): string =>
-  cell.replace(PART, '').replace(/^\s*(?:项|个|条|tests?|checks?)?[\s，,]*/i, '')
+function withoutPart(part: RegExpExecArray): string {
+  const before = part.input.slice(0, part.index)
+  const after = part.input.slice(part.index + part[0].length).trimStart()
+  return before + after.slice(part[3]?.length ?? 0).replace(/^[\s，,]*/, '')
+}
+
+function readPart(cells: string[], stateCell: string): RegExpExecArray | null {
+  for (const cell of cells) {
+    for (const part of cell.matchAll(PART)) {
+      if (Number(part[2]) === 0 || Number(part[1]) > Number(part[2])) continue
+      // A bare "4/5" or a ratio beside a state word in the State column is a count.
+      // In prose it can be a date ("Failed 12/31"), so require a count unit or prefix.
+      if (cell === part[0] || part[3] || !MONTH_DAY.test(part[0])) return part
+      if (cell === stateCell && stateOf(withoutPart(part)) !== null) return part
+      const prefix = COUNT_PREFIX.exec(cell.slice(0, part.index))
+      if (!prefix || (!prefix[1] && prefix.index !== 0)) continue
+      if (prefix[1] || !/^\s+\d{1,2}:\d{2}/.test(cell.slice(part.index + part[0].length))) {
+        return part
+      }
+    }
+  }
+  return null
+}
 
 export function readChecks(card: ReplyCard): Check[] {
   const head = card.head ?? []
@@ -36,14 +62,14 @@ export function readChecks(card: ReplyCard): Check[] {
       .filter((i) => i !== stateColumn && i !== countColumn)
       .map((i) => row[i] ?? '')
       .filter((cell) => cell !== '')
-    const partCell = [said, ...rest].find((cell) => IS_PART.test(cell))
-    const part = PART.exec(partCell ?? '')
+    const part = readPart([said, ...rest], said)
     const [got, of] = part ? [Number(part[1]), Number(part[2])] : [0, 0]
-    let state = stateOf(said) ?? stateOf(withoutPart(said))
+    const stated = part?.input === said ? stateOf(withoutPart(part)) : null
+    let state = stateOf(said) ?? stated
     if (part && got < of && (state === null || state === 'ok')) state = 'bad'
     state ??= part ? 'ok' : 'wait'
     // Beside "failed" the first number may be what failed or what passed: failures are the fewer.
-    const saysBad = part !== null && said.includes(part[0]) && stateOf(withoutPart(said)) === 'bad'
+    const saysBad = stated === 'bad'
     const lost = !part ? 0 : saysBad ? Math.min(got, of - got) || of - got : of - got
     const took = rest.find((cell) => DURATION.test(cell))
     const alone = part !== null && !rest.some((cell) => cell.includes(part[0]) && cell !== part[0])
